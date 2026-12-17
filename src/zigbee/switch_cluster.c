@@ -8,6 +8,7 @@
 #include "hal/printf_selector.h"
 #include "hal/system.h"
 #include "hal/tasks.h"
+#include "hal/timer.h"
 #include "relay_cluster.h"
 #include "zigbee_commands.h"
 
@@ -20,6 +21,12 @@ const uint16_t multistate_num_of_states  = 3;
 #define MULTISTATE_LONG_PRESS      2
 #define MULTISTATE_POSITION_ON     3
 #define MULTISTATE_POSITION_OFF    4
+#define MULTISTATE_DOUBLE_FLIP_A    5
+#define MULTISTATE_DOUBLE_FLIP_B    6
+
+// Toggle (rocker) switches: two position changes within this window are
+// reported as one "double flip" action instead of the second position value.
+#define DOUBLE_FLIP_WINDOW_MS       800
 
 extern zigbee_relay_cluster relay_clusters[];
 extern uint8_t relay_clusters_cnt;
@@ -341,6 +348,27 @@ void switch_cluster_level_control(zigbee_switch_cluster *cluster) {
     }
 }
 
+// Returns the multistate value to report for a toggle switch position change.
+// The second flip inside DOUBLE_FLIP_WINDOW_MS is reported as a double flip.
+// Two values alternate, so consecutive double flips always differ and a
+// consumer that only looks at value changes never misses one.
+// A third quick flip starts a new sequence.
+static uint16_t switch_cluster_toggle_flip_state(zigbee_switch_cluster *cluster,
+                                                 uint16_t position_state) {
+    uint32_t now = hal_millis();
+
+    if (cluster->has_last_flip &&
+        (now - cluster->last_flip_ms) < DOUBLE_FLIP_WINDOW_MS) {
+        cluster->has_last_flip      = 0;
+        cluster->double_flip_parity = !cluster->double_flip_parity;
+        return cluster->double_flip_parity ? MULTISTATE_DOUBLE_FLIP_A
+                                           : MULTISTATE_DOUBLE_FLIP_B;
+    }
+    cluster->has_last_flip = 1;
+    cluster->last_flip_ms  = now;
+    return position_state;
+}
+
 void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
     switch_cluster_flash_indicator(cluster);
 
@@ -350,7 +378,8 @@ void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
             switch_cluster_relay_action_on(cluster);
         }
         switch_cluster_binding_action_on(cluster);
-        cluster->multistate_state = MULTISTATE_POSITION_ON;
+        cluster->multistate_state =
+            switch_cluster_toggle_flip_state(cluster, MULTISTATE_POSITION_ON);
         hal_zigbee_notify_attribute_changed(
             cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
             ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE);
@@ -384,7 +413,8 @@ void switch_cluster_on_button_release(zigbee_switch_cluster *cluster) {
             switch_cluster_relay_action_off(cluster);
         }
         switch_cluster_binding_action_off(cluster);
-        cluster->multistate_state = MULTISTATE_POSITION_OFF;
+        cluster->multistate_state =
+            switch_cluster_toggle_flip_state(cluster, MULTISTATE_POSITION_OFF);
         hal_zigbee_notify_attribute_changed(
             cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
             ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE);
