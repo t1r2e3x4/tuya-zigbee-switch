@@ -450,6 +450,7 @@ CONFIGS = [
     "30jqysvd;NovatoZNR01;BB7u;LB1;SC2u;RB5;",
     "c4muk4ys;TS0012-QS;BB4u;LC2;SD2u;RA0B6;SC3u;RC0D7;SLP;",
     "ol1uhvza;TS130F-NOV;BC3u;LC4;XC2B4f;CB5D2;",
+    "gcagsb9r;TS0002-OXT-A;BD2u;LC2;SB5u;RC4;SB4u;RC3;",
     "aksyshpw;TS0003-C;BB1u;LD7;SC2u;RC0;SC3u;RB4;SD2u;RB5;",
     "tqlv4ug4;TS0001-custom;BD2u;LC0;SB4u;RC2;",
     "Tuya-TS0001-custom;TS0001-custom;BD2u;LC0;SB4u;RC2;",
