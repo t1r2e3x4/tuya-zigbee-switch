@@ -8,7 +8,6 @@
 #include "hal/printf_selector.h"
 #include "hal/system.h"
 #include "hal/tasks.h"
-#include "hal/timer.h"
 #include "relay_cluster.h"
 #include "zigbee_commands.h"
 
@@ -83,8 +82,8 @@ static void switch_cluster_flash_indicator(zigbee_switch_cluster *cluster) {
 void switch_cluster_store_attrs_to_nv(zigbee_switch_cluster *cluster);
 void switch_cluster_load_attrs_from_nv(zigbee_switch_cluster *cluster);
 void switch_cluster_store_double_flip_to_nv(zigbee_switch_cluster *cluster);
-static void switch_cluster_flip_confirm_cb(void *arg);
-static void switch_cluster_toggle_flush_pending(zigbee_switch_cluster *cluster);
+static void switch_cluster_flip_window_cb(void *arg);
+static void switch_cluster_close_flip_window(zigbee_switch_cluster *cluster);
 void switch_cluster_load_double_flip_from_nv(zigbee_switch_cluster *cluster);
 void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
                                   uint16_t attribute_id);
@@ -112,9 +111,9 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
         (ev_button_callback_t)switch_cluster_on_button_long_press;
     cluster->button->callback_param = cluster;
 
-    cluster->flip_confirm_task.handler = switch_cluster_flip_confirm_cb;
-    cluster->flip_confirm_task.arg     = cluster;
-    hal_tasks_init(&cluster->flip_confirm_task);
+    cluster->flip_window_task.handler = switch_cluster_flip_window_cb;
+    cluster->flip_window_task.arg     = cluster;
+    hal_tasks_init(&cluster->flip_window_task);
 
     SETUP_ATTR(0, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_TYPE, ZCL_DATA_TYPE_ENUM8,
                ATTR_READONLY, cluster->mode);
@@ -378,26 +377,24 @@ static void switch_cluster_toggle_perform(zigbee_switch_cluster *cluster,
     }
 }
 
-// Run the deferred action of a single flip, if there is one
-static void switch_cluster_toggle_flush_pending(zigbee_switch_cluster *cluster) {
-    uint8_t pending = cluster->pending_flip_action;
-
-    if (pending == PENDING_FLIP_NONE) {
-        return;
-    }
-    hal_tasks_unschedule(&cluster->flip_confirm_task);
-    cluster->pending_flip_action = PENDING_FLIP_NONE;
-    switch_cluster_toggle_perform(cluster, pending == PENDING_FLIP_ON);
-}
-
-// The double flip window passed with no second flip: it was a single flip
-static void switch_cluster_flip_confirm_cb(void *arg) {
+// The double flip window passed with no second flip: it was a single flip.
+// Run its deferred action, if there is one.
+static void switch_cluster_flip_window_cb(void *arg) {
     zigbee_switch_cluster *cluster = (zigbee_switch_cluster *)arg;
     uint8_t pending = cluster->pending_flip_action;
 
+    cluster->flip_window_open    = 0;
     cluster->pending_flip_action = PENDING_FLIP_NONE;
     if (pending != PENDING_FLIP_NONE) {
         switch_cluster_toggle_perform(cluster, pending == PENDING_FLIP_ON);
+    }
+}
+
+// Treat a flip that still waits for a second one as a single flip, now
+static void switch_cluster_close_flip_window(zigbee_switch_cluster *cluster) {
+    if (cluster->flip_window_open) {
+        hal_tasks_unschedule(&cluster->flip_window_task);
+        switch_cluster_flip_window_cb(cluster);
     }
 }
 
@@ -414,22 +411,22 @@ static void switch_cluster_flip_confirm_cb(void *arg) {
 // With double_flip_defer set, relay and binding actions wait until the window
 // has passed, and are skipped entirely for a double flip, so bound lights do
 // not blink.
+//
+// The window is timed with a task, not by comparing hal_millis() values: that
+// clock wraps every 268 s on Telink, so an old flip could look recent again.
 static void switch_cluster_toggle_flip(zigbee_switch_cluster *cluster,
                                        uint8_t is_on_position) {
     uint16_t position_state =
         is_on_position ? MULTISTATE_POSITION_ON : MULTISTATE_POSITION_OFF;
-    uint32_t now = hal_millis();
 
     if (cluster->double_flip_window_ms == 0) {
-        switch_cluster_toggle_flush_pending(cluster);
         switch_cluster_toggle_perform(cluster, is_on_position);
         cluster->multistate_state = position_state;
-    } else if (cluster->has_last_flip &&
-               (now - cluster->last_flip_ms) < cluster->double_flip_window_ms) {
-        cluster->has_last_flip = 0;
+    } else if (cluster->flip_window_open) {
+        hal_tasks_unschedule(&cluster->flip_window_task);
+        cluster->flip_window_open = 0;
         if (cluster->pending_flip_action != PENDING_FLIP_NONE) {
             // First flip was not acted on yet: drop it, and skip this one too
-            hal_tasks_unschedule(&cluster->flip_confirm_task);
             cluster->pending_flip_action = PENDING_FLIP_NONE;
         } else {
             // First flip was already acted on, keep outputs consistent
@@ -440,14 +437,12 @@ static void switch_cluster_toggle_flip(zigbee_switch_cluster *cluster,
             cluster->double_flip_parity ? MULTISTATE_DOUBLE_FLIP_A
                                         : MULTISTATE_DOUBLE_FLIP_B;
     } else {
-        switch_cluster_toggle_flush_pending(cluster);
-        cluster->has_last_flip = 1;
-        cluster->last_flip_ms  = now;
+        cluster->flip_window_open = 1;
+        hal_tasks_schedule(&cluster->flip_window_task,
+                           cluster->double_flip_window_ms);
         if (cluster->double_flip_defer) {
             cluster->pending_flip_action =
                 is_on_position ? PENDING_FLIP_ON : PENDING_FLIP_OFF;
-            hal_tasks_schedule(&cluster->flip_confirm_task,
-                               cluster->double_flip_window_ms);
         } else {
             switch_cluster_toggle_perform(cluster, is_on_position);
         }
@@ -561,8 +556,7 @@ void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
                                   uint16_t attribute_id) {
     printf("Index at write attr: %d\r\n", cluster->switch_idx);
     // Settings may change what a waiting flip should do: act on it now
-    switch_cluster_toggle_flush_pending(cluster);
-    cluster->has_last_flip = 0;
+    switch_cluster_close_flip_window(cluster);
     if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_WINDOW ||
         attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_DEFER) {
         cluster->double_flip_defer = cluster->double_flip_defer ? 1 : 0;

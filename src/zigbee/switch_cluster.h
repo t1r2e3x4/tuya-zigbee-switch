@@ -39,11 +39,10 @@ typedef struct {
     // Toggle (rocker) double flip detection
     uint16_t             double_flip_window_ms; // 0 = disabled
     uint8_t              double_flip_defer;     // 1 = act only once a single flip is confirmed
-    uint32_t             last_flip_ms;
-    uint8_t              has_last_flip;
+    uint8_t              flip_window_open;      // 1 = a second flip now is a double flip
     uint8_t              double_flip_parity;
     uint8_t              pending_flip_action;   // 0 none, 1 on position, 2 off position
-    hal_task_t           flip_confirm_task;
+    hal_task_t           flip_window_task;
 } zigbee_switch_cluster;
 
 void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,

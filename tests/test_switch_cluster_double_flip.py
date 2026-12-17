@@ -192,6 +192,40 @@ def test_immediate_double_toggles_relay_and_bindings_twice(
     assert bound_cmds(window_device, relay_button_pair) - before == 2
 
 
+@pytest.mark.parametrize("defer", [0, 1])
+def test_single_flip_after_clock_wraps_is_not_double(
+    window_device, relay_button_pair, defer
+):
+    """The ms clock wraps (every 268 s on Telink). A flip that lands just after
+    the same clock value one wrap later must stay a single flip."""
+    cfg(
+        window_device,
+        relay_button_pair,
+        ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_DEFER,
+        defer,
+    )
+    pin = relay_button_pair.button_pin
+    window_device.press_button(pin)
+    assert state(window_device, relay_button_pair) == POSITION_ON
+    window_device.step_time(WINDOW_MS * 2)
+    window_device.step_time(2**32 - WINDOW_MS * 2)
+    window_device.release_button(pin)
+    assert state(window_device, relay_button_pair) == POSITION_OFF
+
+
+def test_changing_setting_closes_window(window_device, relay_button_pair):
+    pin = relay_button_pair.button_pin
+    window_device.press_button(pin)
+    cfg(
+        window_device,
+        relay_button_pair,
+        ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_WINDOW,
+        WINDOW_MS,
+    )
+    window_device.release_button(pin)
+    assert state(window_device, relay_button_pair) == POSITION_OFF
+
+
 # ---- window set, deferred actions ------------------------------------------
 
 
