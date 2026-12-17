@@ -17,6 +17,11 @@ typedef struct {
 } zigbee_switch_cluster_config;
 
 typedef struct {
+    uint16_t window_ms;
+    uint8_t  defer;
+} zigbee_switch_double_flip_config;
+
+typedef struct {
     uint8_t              switch_idx;
     uint8_t              endpoint;
     uint8_t              mode;
@@ -25,15 +30,20 @@ typedef struct {
     uint8_t              relay_index;
     uint8_t              binded_mode;
     button_t *           button;
-    hal_zigbee_attribute attr_infos[8];
+    hal_zigbee_attribute attr_infos[10];
     uint16_t             multistate_state;
     hal_zigbee_attribute multistate_attr_infos[4];
     uint8_t              level_move_rate;
     uint8_t              level_move_direction;
     led_t *              indicator_led;
+    // Toggle (rocker) double flip detection
+    uint16_t             double_flip_window_ms; // 0 = disabled
+    uint8_t              double_flip_defer;     // 1 = act only once a single flip is confirmed
     uint32_t             last_flip_ms;
     uint8_t              has_last_flip;
     uint8_t              double_flip_parity;
+    uint8_t              pending_flip_action;   // 0 none, 1 on position, 2 off position
+    hal_task_t           flip_confirm_task;
 } zigbee_switch_cluster;
 
 void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,

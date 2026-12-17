@@ -16,17 +16,17 @@ const uint8_t  multistate_out_of_service = 0;
 const uint8_t  multistate_flags          = 0;
 const uint16_t multistate_num_of_states  = 3;
 
-#define MULTISTATE_NOT_PRESSED     0
-#define MULTISTATE_PRESS           1
-#define MULTISTATE_LONG_PRESS      2
-#define MULTISTATE_POSITION_ON     3
-#define MULTISTATE_POSITION_OFF    4
+#define MULTISTATE_NOT_PRESSED      0
+#define MULTISTATE_PRESS            1
+#define MULTISTATE_LONG_PRESS       2
+#define MULTISTATE_POSITION_ON      3
+#define MULTISTATE_POSITION_OFF     4
 #define MULTISTATE_DOUBLE_FLIP_A    5
 #define MULTISTATE_DOUBLE_FLIP_B    6
 
-// Toggle (rocker) switches: two position changes within this window are
-// reported as one "double flip" action instead of the second position value.
-#define DOUBLE_FLIP_WINDOW_MS       800
+#define PENDING_FLIP_NONE           0
+#define PENDING_FLIP_ON             1
+#define PENDING_FLIP_OFF            2
 
 extern zigbee_relay_cluster relay_clusters[];
 extern uint8_t relay_clusters_cnt;
@@ -82,6 +82,10 @@ static void switch_cluster_flash_indicator(zigbee_switch_cluster *cluster) {
 
 void switch_cluster_store_attrs_to_nv(zigbee_switch_cluster *cluster);
 void switch_cluster_load_attrs_from_nv(zigbee_switch_cluster *cluster);
+void switch_cluster_store_double_flip_to_nv(zigbee_switch_cluster *cluster);
+static void switch_cluster_flip_confirm_cb(void *arg);
+static void switch_cluster_toggle_flush_pending(zigbee_switch_cluster *cluster);
+void switch_cluster_load_double_flip_from_nv(zigbee_switch_cluster *cluster);
 void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
                                   uint16_t attribute_id);
 
@@ -98,6 +102,7 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
     switch_cluster_by_endpoint[endpoint->endpoint] = cluster;
     cluster->endpoint = endpoint->endpoint;
     switch_cluster_load_attrs_from_nv(cluster);
+    switch_cluster_load_double_flip_from_nv(cluster);
 
     cluster->button->on_press =
         (ev_button_callback_t)switch_cluster_on_button_press;
@@ -106,6 +111,10 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
     cluster->button->on_long_press =
         (ev_button_callback_t)switch_cluster_on_button_long_press;
     cluster->button->callback_param = cluster;
+
+    cluster->flip_confirm_task.handler = switch_cluster_flip_confirm_cb;
+    cluster->flip_confirm_task.arg     = cluster;
+    hal_tasks_init(&cluster->flip_confirm_task);
 
     SETUP_ATTR(0, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_TYPE, ZCL_DATA_TYPE_ENUM8,
                ATTR_READONLY, cluster->mode);
@@ -124,11 +133,16 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
                ZCL_DATA_TYPE_UINT8, ATTR_WRITABLE, cluster->level_move_rate);
     SETUP_ATTR(7, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_BINDING_MODE,
                ZCL_DATA_TYPE_ENUM8, ATTR_WRITABLE, cluster->binded_mode);
+    SETUP_ATTR(8, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_WINDOW,
+               ZCL_DATA_TYPE_UINT16, ATTR_WRITABLE,
+               cluster->double_flip_window_ms);
+    SETUP_ATTR(9, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_DEFER,
+               ZCL_DATA_TYPE_BOOLEAN, ATTR_WRITABLE, cluster->double_flip_defer);
 
     // Configuration
     endpoint->clusters[endpoint->cluster_count].cluster_id =
         ZCL_CLUSTER_ON_OFF_SWITCH_CONFIG;
-    endpoint->clusters[endpoint->cluster_count].attribute_count = 8;
+    endpoint->clusters[endpoint->cluster_count].attribute_count = 10;
     endpoint->clusters[endpoint->cluster_count].attributes      = cluster->attr_infos;
     endpoint->clusters[endpoint->cluster_count].is_server       = 1;
     endpoint->cluster_count++;
@@ -348,25 +362,100 @@ void switch_cluster_level_control(zigbee_switch_cluster *cluster) {
     }
 }
 
-// Returns the multistate value to report for a toggle switch position change.
-// The second flip inside DOUBLE_FLIP_WINDOW_MS is reported as a double flip.
+// Relay + binding actions of a toggle (rocker) switch for one position change
+static void switch_cluster_toggle_perform(zigbee_switch_cluster *cluster,
+                                          uint8_t is_on_position) {
+    if (is_on_position) {
+        if (cluster->relay_mode != ZCL_ONOFF_CONFIGURATION_RELAY_MODE_DETACHED) {
+            switch_cluster_relay_action_on(cluster);
+        }
+        switch_cluster_binding_action_on(cluster);
+    } else {
+        if (cluster->relay_mode != ZCL_ONOFF_CONFIGURATION_RELAY_MODE_DETACHED) {
+            switch_cluster_relay_action_off(cluster);
+        }
+        switch_cluster_binding_action_off(cluster);
+    }
+}
+
+// Run the deferred action of a single flip, if there is one
+static void switch_cluster_toggle_flush_pending(zigbee_switch_cluster *cluster) {
+    uint8_t pending = cluster->pending_flip_action;
+
+    if (pending == PENDING_FLIP_NONE) {
+        return;
+    }
+    hal_tasks_unschedule(&cluster->flip_confirm_task);
+    cluster->pending_flip_action = PENDING_FLIP_NONE;
+    switch_cluster_toggle_perform(cluster, pending == PENDING_FLIP_ON);
+}
+
+// The double flip window passed with no second flip: it was a single flip
+static void switch_cluster_flip_confirm_cb(void *arg) {
+    zigbee_switch_cluster *cluster = (zigbee_switch_cluster *)arg;
+    uint8_t pending = cluster->pending_flip_action;
+
+    cluster->pending_flip_action = PENDING_FLIP_NONE;
+    if (pending != PENDING_FLIP_NONE) {
+        switch_cluster_toggle_perform(cluster, pending == PENDING_FLIP_ON);
+    }
+}
+
+// Handles one position change of a toggle (rocker) switch.
+//
+// With double_flip_window_ms == 0 this is the classic behaviour: act and
+// report the position.
+//
+// Otherwise the second flip inside the window is reported as a double flip.
 // Two values alternate, so consecutive double flips always differ and a
-// consumer that only looks at value changes never misses one.
-// A third quick flip starts a new sequence.
-static uint16_t switch_cluster_toggle_flip_state(zigbee_switch_cluster *cluster,
-                                                 uint16_t position_state) {
+// consumer that only looks at value changes never misses one. A third quick
+// flip starts a new sequence.
+//
+// With double_flip_defer set, relay and binding actions wait until the window
+// has passed, and are skipped entirely for a double flip, so bound lights do
+// not blink.
+static void switch_cluster_toggle_flip(zigbee_switch_cluster *cluster,
+                                       uint8_t is_on_position) {
+    uint16_t position_state =
+        is_on_position ? MULTISTATE_POSITION_ON : MULTISTATE_POSITION_OFF;
     uint32_t now = hal_millis();
 
-    if (cluster->has_last_flip &&
-        (now - cluster->last_flip_ms) < DOUBLE_FLIP_WINDOW_MS) {
-        cluster->has_last_flip      = 0;
+    if (cluster->double_flip_window_ms == 0) {
+        switch_cluster_toggle_flush_pending(cluster);
+        switch_cluster_toggle_perform(cluster, is_on_position);
+        cluster->multistate_state = position_state;
+    } else if (cluster->has_last_flip &&
+               (now - cluster->last_flip_ms) < cluster->double_flip_window_ms) {
+        cluster->has_last_flip = 0;
+        if (cluster->pending_flip_action != PENDING_FLIP_NONE) {
+            // First flip was not acted on yet: drop it, and skip this one too
+            hal_tasks_unschedule(&cluster->flip_confirm_task);
+            cluster->pending_flip_action = PENDING_FLIP_NONE;
+        } else {
+            // First flip was already acted on, keep outputs consistent
+            switch_cluster_toggle_perform(cluster, is_on_position);
+        }
         cluster->double_flip_parity = !cluster->double_flip_parity;
-        return cluster->double_flip_parity ? MULTISTATE_DOUBLE_FLIP_A
-                                           : MULTISTATE_DOUBLE_FLIP_B;
+        cluster->multistate_state   =
+            cluster->double_flip_parity ? MULTISTATE_DOUBLE_FLIP_A
+                                        : MULTISTATE_DOUBLE_FLIP_B;
+    } else {
+        switch_cluster_toggle_flush_pending(cluster);
+        cluster->has_last_flip = 1;
+        cluster->last_flip_ms  = now;
+        if (cluster->double_flip_defer) {
+            cluster->pending_flip_action =
+                is_on_position ? PENDING_FLIP_ON : PENDING_FLIP_OFF;
+            hal_tasks_schedule(&cluster->flip_confirm_task,
+                               cluster->double_flip_window_ms);
+        } else {
+            switch_cluster_toggle_perform(cluster, is_on_position);
+        }
+        cluster->multistate_state = position_state;
     }
-    cluster->has_last_flip = 1;
-    cluster->last_flip_ms  = now;
-    return position_state;
+    hal_zigbee_notify_attribute_changed(
+        cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
+        ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE);
 }
 
 void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
@@ -374,15 +463,7 @@ void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
 
     if (cluster->mode == ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE) {
         // Toggle does not support modes (RISE, SHORT, LONG)
-        if (cluster->relay_mode != ZCL_ONOFF_CONFIGURATION_RELAY_MODE_DETACHED) {
-            switch_cluster_relay_action_on(cluster);
-        }
-        switch_cluster_binding_action_on(cluster);
-        cluster->multistate_state =
-            switch_cluster_toggle_flip_state(cluster, MULTISTATE_POSITION_ON);
-        hal_zigbee_notify_attribute_changed(
-            cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
-            ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE);
+        switch_cluster_toggle_flip(cluster, 1);
         return;
     }
 
@@ -409,15 +490,7 @@ void switch_cluster_on_button_release(zigbee_switch_cluster *cluster) {
 
     if (cluster->mode == ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE) {
         // Toggle does not support modes (RISE, SHORT, LONG)
-        if (cluster->relay_mode != ZCL_ONOFF_CONFIGURATION_RELAY_MODE_DETACHED) {
-            switch_cluster_relay_action_off(cluster);
-        }
-        switch_cluster_binding_action_off(cluster);
-        cluster->multistate_state =
-            switch_cluster_toggle_flip_state(cluster, MULTISTATE_POSITION_OFF);
-        hal_zigbee_notify_attribute_changed(
-            cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
-            ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE);
+        switch_cluster_toggle_flip(cluster, 0);
         return;
     }
 
@@ -487,6 +560,15 @@ void synchronize_multistate_state(zigbee_switch_cluster *cluster) {
 void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
                                   uint16_t attribute_id) {
     printf("Index at write attr: %d\r\n", cluster->switch_idx);
+    // Settings may change what a waiting flip should do: act on it now
+    switch_cluster_toggle_flush_pending(cluster);
+    cluster->has_last_flip = 0;
+    if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_WINDOW ||
+        attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_FLIP_DEFER) {
+        cluster->double_flip_defer = cluster->double_flip_defer ? 1 : 0;
+        switch_cluster_store_double_flip_to_nv(cluster);
+        return;
+    }
     if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_RELAY_INDEX) {
         if (relay_clusters_cnt == 0) {
             cluster->relay_index = 0;
@@ -505,7 +587,30 @@ void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
     switch_cluster_store_attrs_to_nv(cluster);
 }
 
-zigbee_switch_cluster_config nv_config_buffer;
+zigbee_switch_cluster_config     nv_config_buffer;
+zigbee_switch_double_flip_config nv_double_flip_buffer;
+
+void switch_cluster_store_double_flip_to_nv(zigbee_switch_cluster *cluster) {
+    nv_double_flip_buffer.window_ms = cluster->double_flip_window_ms;
+    nv_double_flip_buffer.defer     = cluster->double_flip_defer;
+    hal_nvm_write(NV_ITEM_SWITCH_DOUBLE_FLIP_CONFIG(cluster->switch_idx),
+                  sizeof(zigbee_switch_double_flip_config),
+                  (uint8_t *)&nv_double_flip_buffer);
+}
+
+void switch_cluster_load_double_flip_from_nv(zigbee_switch_cluster *cluster) {
+    hal_nvm_status_t st = hal_nvm_read(
+        NV_ITEM_SWITCH_DOUBLE_FLIP_CONFIG(cluster->switch_idx),
+        sizeof(zigbee_switch_double_flip_config),
+        (uint8_t *)&nv_double_flip_buffer);
+
+    if (st != HAL_NVM_SUCCESS) {
+        // Not configured: double flip detection stays off
+        return;
+    }
+    cluster->double_flip_window_ms = nv_double_flip_buffer.window_ms;
+    cluster->double_flip_defer     = nv_double_flip_buffer.defer ? 1 : 0;
+}
 
 void switch_cluster_store_attrs_to_nv(zigbee_switch_cluster *cluster) {
     nv_config_buffer.action      = cluster->action;

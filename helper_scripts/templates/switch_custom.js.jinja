@@ -95,6 +95,29 @@ const romasku = {
             valueMax: 5000,
             entityCategory: "config",
         }),
+    doubleFlipWindow: (name, endpointName) =>
+        numeric({
+            name,
+            endpointNames: [endpointName],
+            cluster: "genOnOffSwitchCfg",
+            attribute: { ID: 0xff10, type: 0x21 }, // uint16
+            description: "Toggle (rocker) switches: two flips within this time (ms) are reported as a double flip. 0 disables it",
+            valueMin: 0,
+            valueMax: 2000,
+            entityCategory: "config",
+        }),
+    doubleFlipDefer: (name, endpointName) =>
+        binary({
+            name,
+            endpointName,
+            valueOn: ["ON", 1],
+            valueOff: ["OFF", 0],
+            cluster: "genOnOffSwitchCfg",
+            attribute: { ID: 0xff11, type: 0x10 }, // Boolean
+            description: "Toggle (rocker) switches: wait for the double flip time before acting on relay and bindings, and do nothing on a double flip (bound lights do not blink)",
+            access: "ALL",
+            entityCategory: "config",
+        }),
     levelMoveRate: (name, endpointName) =>
         numeric({
             name,
@@ -471,6 +494,8 @@ const definitions = [
             romasku.bindedMode("{{switchName}}_binded_mode", "{{switchName}}"),
             romasku.longPressDuration("{{switchName}}_long_press_duration", "{{switchName}}"),
             romasku.levelMoveRate("{{switchName}}_level_move_rate", "{{switchName}}"),
+            romasku.doubleFlipWindow("{{switchName}}_double_flip_window", "{{switchName}}"),
+            romasku.doubleFlipDefer("{{switchName}}_double_flip_defer", "{{switchName}}"),
             {% endfor %}
             {% for relayName in device.relayIndicatorNames %}
             romasku.relayIndicatorMode("{{relayName}}_indicator_mode", "{{relayName}}"),

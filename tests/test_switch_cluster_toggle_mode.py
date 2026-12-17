@@ -379,8 +379,6 @@ def test_toggle_mode_multistate_value(
         == "3"
     )
 
-    # A second flip inside the double flip window is reported as a double flip
-    toggle_device.step_time(1000)
     toggle_device.release_button(relay_button_pair.button_pin)
 
     assert (
